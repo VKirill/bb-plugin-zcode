@@ -1,5 +1,8 @@
 // zcode-cli-acp: ACP stdio agent that runs ZCode's bundled CLI headless with a Coding Plan API key.
-// Never reads or writes ~/.zcode/v2 (the desktop app's sign-in). The key is never printed or logged.
+// Free uses the builtin account:zai-start-plan through app-server, with the owner's existing app token refreshed in memory
+// before each attempt. The app's credentials/device state are read-only. No captcha is solved or replayed; verification stops
+// the request and asks the owner to open ZCode. Paid keeps its Coding Plan key. Free's token never enters provider_config;
+// neither tariff logs secrets.
 import { execFileSync, spawn } from "node:child_process";
 import crypto, { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -7,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 
-const VERSION = "0.5.3";
+const VERSION = "0.5.6";
 const HOME = os.homedir();
 const STATE_DIR = path.join(HOME, ".zcode-bridge");
 const CLI_HOME = process.env.ZCODE_CLI_HOME || path.join(HOME, ".zcode-bridge", "cli-home");
@@ -18,13 +21,12 @@ const SESSIONS_FILE = process.env.ZCODE_CLI_ACP_SESSIONS || path.join(STATE_DIR,
 const ATTACH_LIMIT = 16000;
 const PLAN = "zai-individual-coding-plan";
 const PROVIDER_ID = `account:${PLAN}`;
-// The Start Plan (the «· Free» tariff) runs headless on zcode.z.ai with the desktop app's own zcodejwttoken as the Authorization
-// header and the Coding Plan key as access.apiKey. Its data dir is <CLI_HOME>/start-plan; provider_config.json is written there
-// before every free turn (mode 0600) from a freshly read token and key.
+// Start Plan uses ZCode 3.17.2's account provider, native busy handling and per-attempt runtime auth protocol.
 const FREE_MODEL = "GLM-5.3-Flash-Free";
-const FREE_KEY_STORE = "GLM-5.3-Flash";
+const START_PROVIDER = "account:zai-start-plan";
 const APP_CREDENTIALS = process.env.ZCODE_APP_CREDENTIALS || path.join(HOME, ".zcode", "v2", "credentials.json");
-const START_PLAN_BASE_URL = "https://zcode.z.ai/api/v1/zcode-plan/anthropic";
+const APP_TELEMETRY = process.env.ZCODE_APP_TELEMETRY || path.join(HOME, ".zcode", "v2", "telemetry-state.json");
+const APP_INFO = process.env.ZCODE_APP_INFO_PLIST || "/Applications/ZCode.app/Contents/Info.plist";
 const SECRETS = new Set();
 const MODELS = [
   { value: "GLM-5.3-Flash", name: "GLM-5.3-Flash" },
@@ -114,25 +116,36 @@ function readStoredKey(modelId) {
     return null;
   }
 }
-function startPlanConfig(token, apiKey) {
+function startPlanConfig() {
   return {
     schemaVersion: 1,
     config: {
       providerConfigRules: {
-        providerRules: [{
-          providerId: "bb-start-plan",
-          config: {
-            group: "standard-personal",
-            personalModelIds: ["GLM-5.3-Flash"],
-            api: { type: "anthropic-messages", baseUrl: START_PLAN_BASE_URL, headers: { Authorization: `Bearer ${token}` } },
-            access: { type: "api-key", apiKey },
-          },
-        }],
+        providerRules: [],
       },
       modelConfigRules: { providerModelRules: [], manualProviderModelRules: [] },
-      defaultModelSelection: { providerId: "bb-start-plan", modelId: "GLM-5.3-Flash" },
+      defaultModelSelection: { providerId: START_PROVIDER, modelId: "GLM-5.3-Flash" },
     },
   };
+}
+function startPlanIdentity() {
+  const token = readAppToken();
+  if (!token) throw new AcpError(-32000, "Start Plan: zcodejwttoken is missing or unreadable; open ZCode and sign in.");
+  SECRETS.add(token);
+  let deviceMid, appVersion;
+  try {
+    deviceMid = JSON.parse(fs.readFileSync(APP_TELEMETRY, "utf8")).deviceMid;
+    appVersion = execFileSync("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", APP_INFO], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {}
+  if (typeof deviceMid !== "string" || !/^[\x21-\x7e]+$/.test(deviceMid) || !appVersion) throw new AcpError(-32000, "Start Plan: installed app version or existing device identity is unavailable; open ZCode once.");
+  SECRETS.add(deviceMid);
+  return { token, deviceMid, appVersion };
+}
+function freeTurnError(message) {
+  const text = redact(message);
+  if (/unusual activity|security verification|captcha|provider(?:Error)?Code[\s"':=]*3007|请完成安全验证/i.test(text)) return `Start Plan requires security verification. Open ZCode and complete it; no automatic captcha retry. (${text.slice(-400)})`;
+  if (/exceed quota limit|provider(?:Error)?Code[\s"':=]*1005/i.test(text)) return `Start Plan quota unavailable (providerCode 1005, exceed quota limit). ${text.slice(-400)}`;
+  return text;
 }
 function providerConfig(modelId) {
   return {
@@ -141,6 +154,28 @@ function providerConfig(modelId) {
       providerConfigRules: { providerRules: [] },
       modelConfigRules: { providerModelRules: [], manualProviderModelRules: [] },
       defaultModelSelection: { providerId: PROVIDER_ID, modelId },
+    },
+  };
+}
+// The app-server provider registry does not expose the `account:` provider's model catalog headless (project_token), so paid
+// turns go through a personal `bb-coding-plan` rule: the same Coding Plan endpoint, the set-key key as access.apiKey.
+function codingPlanConfig(apiKey, modelId) {
+  return {
+    schemaVersion: 1,
+    config: {
+      providerConfigRules: {
+        providerRules: [{
+          providerId: "bb-coding-plan",
+          config: {
+            group: "standard-personal",
+            personalModelIds: MODELS.filter((m) => m.value !== FREE_MODEL).map((m) => m.value),
+            api: { type: "anthropic-messages", baseUrl: "https://api.z.ai/api/anthropic" },
+            access: { type: "zhipu-coding-plan-api-key", apiKey },
+          },
+        }],
+      },
+      modelConfigRules: { providerModelRules: [], manualProviderModelRules: [] },
+      defaultModelSelection: { providerId: "bb-coding-plan", modelId },
     },
   };
 }
@@ -419,6 +454,13 @@ async function endSession(s) {
   s.ended = true;
   s.cancelled = true;
   if (s.active?.child) killGroup(s.active.child);
+  const act = s.active;
+  if (act?.srv && act.turn) {
+    try {
+      await srvRequest(act.srv, "session/stop", { sessionId: act.zsid });
+    } catch {}
+    finishTurn(s, act.turn, { cancelled: true });
+  }
   endSessionMcp(s);
 }
 
@@ -529,29 +571,302 @@ function cliEnv(model, dataDir) {
     HOME,
     ZCODE_DATA_BASE_DIR: dataDir || path.join(CLI_HOME, model),
     ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: BUILTIN_CONFIG,
+    ZCODE_PERSONAL_PROVIDER_CONFIG_FILE: path.join(dataDir || path.join(CLI_HOME, model), ".zcode", "v2", "provider_config.json"),
   };
+}
+
+// ---------------------------------------------------------------- persistent app-server transport
+// A `zcode -p` turn pays the full CLI cold start (Node boot, provider bootstrap, MCP connect) on every prompt. The
+// `zcode app-server` command is a JSON-RPC stdio server that does that once; a turn is then `session/send` (~3-6ms to be
+// accepted) plus streamed `session/event` notifications. One server is kept per model data dir and restarted only when the
+// provider_config fingerprint changes (rotated app token or Coding Plan key) or the process dies. ZCODE_ACP_TRANSPORT=cli
+// falls back to the per-turn `-p` spawn.
+const TRANSPORT = process.env.ZCODE_ACP_TRANSPORT || "appserver";
+const RUNTIME_PREFS = Object.freeze({ nativeSearchEnhancementsEnabled: false, toolSearchMode: "off", subagentRuntimeConfigEnabled: false, memoryEnabled: false, askUserQuestionAutoResolutionEnabled: false, modelContextBudgetStrategy: "preflight-v1" });
+const servers = new Map(); // data dir -> server
+let clientSeq = 0;
+const clientPending = new Map(); // our requests to the client (permission cards)
+
+// The data dir, provider/model ids and provider_config.json text a turn on `model` needs. Credentials are re-read on every
+// call, so a rotated app token is picked up immediately; the server respawns only when this text actually differs.
+function serverTarget(model) {
+  if (model === FREE_MODEL) {
+    const identity = startPlanIdentity();
+    return { dataDir: path.join(CLI_HOME, "start-plan"), providerId: START_PROVIDER, modelId: "GLM-5.3-Flash", config: JSON.stringify(startPlanConfig()), identity };
+  }
+  const apiKey = readStoredKey(model);
+  if (!apiKey) throw new AcpError(-32000, redact(KEY_ERROR));
+  SECRETS.add(apiKey);
+  return { dataDir: path.join(CLI_HOME, model), providerId: "bb-coding-plan", modelId: model, config: JSON.stringify(codingPlanConfig(apiKey, model)) };
+}
+
+function srvWrite(srv, message) {
+  try {
+    srv.proc.stdin.write(JSON.stringify(message) + "\n");
+    return true;
+  } catch {
+    return false;
+  }
+}
+function srvRequest(srv, method, params) {
+  const id = srv.nextId++;
+  return new Promise((resolve, reject) => {
+    srv.pending.set(id, { resolve, reject });
+    if (!srvWrite(srv, { id, method, params })) {
+      srv.pending.delete(id);
+      reject(new AcpError(-32603, "app-server stdin is closed"));
+    }
+  });
+}
+function sessionByZsid(zsid) {
+  for (const s of sessions.values()) if (s.zcodeSessionId === zsid) return s;
+  return null;
+}
+function killServer(srv, why) {
+  if (!srv.alive) return;
+  srv.alive = false;
+  for (const p of srv.pending.values()) p.reject(new AcpError(-32603, `app-server ${why}`));
+  srv.pending.clear();
+  for (const s of sessions.values()) {
+    if (s.active?.srv === srv) {
+      const t = s.active.turn;
+      s.active = null;
+      s.zsubscribed = false;
+      t?.reject(new AcpError(-32603, `app-server ${why}`));
+    }
+    if (s.zserver === srv) s.zsubscribed = false;
+  }
+  try {
+    srv.proc?.kill("SIGTERM");
+  } catch {}
+}
+// The app-server asks its client before a tool run in the non-yolo modes; relay it to BB as a permission card, exactly the
+// relay path the outer agent supports. A refused or failed card denies the tool.
+async function relayPermission(s, p) {
+  if (!s) return { decision: "deny", reason: "unknown session" };
+  try {
+    const res = await requestClient("session/request_permission", {
+      sessionId: s.id,
+      toolCall: { toolCallId: p.toolCallId || "tool", title: p.toolName || "tool", kind: toolKind(p.toolName), status: "pending", rawInput: p.input ?? {} },
+      options: [
+        { optionId: "allow", name: "Allow", kind: "allow_once" },
+        { optionId: "allow_always", name: "Always allow", kind: "allow_always" },
+        { optionId: "deny", name: "Reject", kind: "reject_once" },
+      ],
+    });
+    const picked = res?.outcome?.optionId;
+    return { decision: String(picked || "").startsWith("allow") ? "allow" : "deny", reason: `client ${res?.outcome?.outcome || "refused"}` };
+  } catch (e) {
+    return { decision: "deny", reason: redact(String(e?.message || e)) };
+  }
+}
+function onServerRequest(srv, msg) {
+  const answer = (result) => srvWrite(srv, { id: msg.id, result });
+  if (msg.method === "interaction/requestProviderRuntimeHeaders") {
+    try {
+      if (msg.params?.providerId === START_PROVIDER) {
+        if (msg.params.reason === "captcha-retry") throw new Error("Security verification required; open ZCode and complete it.");
+        let traffic;
+        try { traffic = JSON.parse(fs.readFileSync(path.join(STATE_DIR, "free-traffic.json"), "utf8")); } catch (e) { if (e.code !== "ENOENT") throw e; }
+        if (traffic?.blockedUntil > Date.now()) throw new Error("Free is paused for security verification; open ZCode and complete it.");
+        const { token, deviceMid } = startPlanIdentity();
+        // ZCode's own buildCliZCodeSourceHeaders supplies version, OS, architecture, locale, timezone and source title.
+        // Only the existing app device id is added through the same per-attempt requestAuth protocol the app uses.
+        log("Start Plan request headers: Authorization, User-Agent, X-ZCode-App-Version, HTTP-Referer, X-Title, X-Platform, X-Release-Channel, X-Client-Language, X-Client-Timezone, X-Os-Category, X-Os-Version, X-ZCode-Agent, X-Device-Mid");
+        return answer({ headersApplied: true, requestAuth: { apiKey: token, headers: { "X-Device-Mid": deviceMid } } });
+      }
+      const s = sessionByZsid(msg.params?.sessionId);
+      const apiKey = s && readStoredKey(s.model);
+      if (apiKey) { SECRETS.add(apiKey); return answer({ headersApplied: true, requestAuth: { apiKey } }); }
+      return answer({ headersApplied: false, errorMessage: KEY_ERROR });
+    } catch (e) {
+      return answer({ headersApplied: false, errorMessage: freeTurnError(e.message) });
+    }
+  }
+  if (msg.method === "session/requestRuntimePreferences") return answer({ ...RUNTIME_PREFS });
+  if (msg.method === "interaction/requestPermission") {
+    relayPermission(sessionByZsid(msg.params?.sessionId), msg.params || {}).then(answer, () => answer({ decision: "deny", reason: "permission relay failed" }));
+    return;
+  }
+  answer(null);
+}
+// session/event notifications drive the ACP stream: text/reasoning deltas become message chunks, tool.updated rows become
+// tool_call updates, turn.completed resolves the pending prompt and turn.failed rejects it.
+function onSessionEvent(p) {
+  const s = sessionByZsid(p.sessionId);
+  const t = s?.active?.turn;
+  if (!t || s.cancelled) return;
+  const pay = p.payload || {};
+  const kind = pay.kind;
+  const deltaKind = kind === "text_delta" || kind === "reasoning_delta" ? kind : p.type === "part.delta" && (pay.field === "text" || pay.field === "reasoning") ? (pay.field === "text" ? "text_delta" : "reasoning_delta") : null;
+  if (deltaKind && typeof pay.delta === "string" && pay.delta) {
+    s.emitted = true;
+    update(s.id, { sessionUpdate: deltaKind === "text_delta" ? "agent_message_chunk" : "agent_thought_chunk", content: { type: "text", text: pay.delta } });
+    return;
+  }
+  if (p.type === "tool.updated" && pay.toolCallId && kind !== "batch") {
+    const id = pay.toolCallId;
+    if (!t.seenTools.has(id)) {
+      t.seenTools.add(id);
+      update(s.id, { sessionUpdate: "tool_call", toolCallId: id, title: pay.toolName || "tool", kind: toolKind(pay.toolName), status: "in_progress", rawInput: pay.input ?? {} });
+    }
+    const failed = kind === "failed" || pay.result?.success === false;
+    if (failed || pay.result || kind === "completed") {
+      update(s.id, { sessionUpdate: "tool_call_update", toolCallId: id, title: pay.toolName || "tool", kind: toolKind(pay.toolName), status: failed ? "failed" : "completed", rawInput: pay.input ?? {} });
+    }
+    return;
+  }
+  if (p.type === "turn.completed") {
+    const resultType = pay.resultType || "success";
+    if (resultType === "cancelled" || s.cancelled) return finishTurn(s, t, { cancelled: true });
+    const response = typeof pay.response === "string" ? pay.response : "";
+    if (resultType !== "success" || /exceed quota limit|providerCode\s*1005/i.test(response)) {
+      const msg = s.model === FREE_MODEL ? freeTurnError(response || resultType) : `${resultType}: ${redact(response).slice(-200)}`;
+      return finishTurn(s, t, null, msg);
+    }
+    finishTurn(s, t, { json: { sessionId: p.sessionId, response, usage: pay.usage || {} } });
+    return;
+  }
+  if (p.type === "turn.failed") {
+    const err = redact(pay.error?.message || pay.message || "turn failed");
+    finishTurn(s, t, null, s.model === FREE_MODEL ? freeTurnError(err) : err);
+  }
+}
+function finishTurn(s, t, ok, err) {
+  if (s.active?.turn !== t) return;
+  s.active = null;
+  if (err != null) t.reject(new AcpError(-32000, err));
+  else t.resolve(ok);
+}
+function onServerLine(srv, line) {
+  srv.markReady?.();
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return;
+  }
+  if (msg.method && msg.id !== undefined) return onServerRequest(srv, msg);
+  if (msg.id !== undefined) {
+    const p = srv.pending.get(msg.id);
+    if (!p) return;
+    srv.pending.delete(msg.id);
+    msg.error ? p.reject(new AcpError(msg.error.code ?? -32603, redact(msg.error.message || "app-server error"))) : p.resolve(msg.result);
+    return;
+  }
+  if (msg.method === "session/event") onSessionEvent(msg.params || {});
+}
+async function ensureServer(target) {
+  const fingerprint = crypto.createHash("sha256").update(JSON.stringify([target.config, target.identity?.appVersion, target.identity?.deviceMid])).digest("hex");
+  let srv = servers.get(target.dataDir);
+  if (srv?.alive && srv.fingerprint === fingerprint) return srv;
+  if (srv?.alive) killServer(srv, "provider config changed");
+  const v2 = path.join(target.dataDir, ".zcode", "v2");
+  fs.mkdirSync(v2, { recursive: true });
+  const configFile = path.join(v2, "provider_config.json");
+  fs.writeFileSync(configFile, target.config + "\n", { mode: 0o600 });
+  fs.chmodSync(configFile, 0o600);
+  const spawnedAt = Date.now();
+  const env = cliEnv(null, target.dataDir);
+  if (target.identity) {
+    env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = path.join(v2, "zcode-builtin.json");
+    fs.copyFileSync(BUILTIN_CONFIG, env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE);
+    env.ZCODE_APP_VERSION = target.identity.appVersion;
+    env.ZCODE_TELEMETRY_DEVICE_MID = target.identity.deviceMid;
+    // Reuse this Mac's existing telemetry identity in the isolated CLI home too; never generate a second device id.
+    fs.writeFileSync(path.join(v2, "telemetry-state.json"), JSON.stringify({ deviceMid: target.identity.deviceMid }), { mode: 0o600 });
+  }
+  const proc = spawn(process.execPath, [CLI_ENTRY, "app-server"], { env, stdio: ["pipe", "pipe", "pipe"] });
+  // stdin is pipe-buffered: requests are sent at once and the server reads them when its startup allows.
+  srv = { fingerprint, dataDir: target.dataDir, proc, nextId: 1, pending: new Map(), alive: true, markReady: () => { srv.markReady = null; log(`app-server for ${target.dataDir} ready in ${Date.now() - spawnedAt}ms`); } };
+  servers.set(target.dataDir, srv);
+  proc.stderr?.setEncoding("utf8");
+  proc.stderr?.on("data", (d) => log("app-server:", String(d).trim().slice(-300)));
+  readline.createInterface({ input: proc.stdout }).on("line", (line) => onServerLine(srv, line));
+  const dead = () => killServer(srv, "exited");
+  proc.on("exit", dead);
+  proc.on("error", dead);
+  if (target.providerId === START_PROVIDER) {
+    const builtin = JSON.parse(fs.readFileSync(BUILTIN_CONFIG, "utf8"));
+    const startPlan = builtin.config.providerConfigRules.providerRules.find((r) => r.providerId === START_PROVIDER);
+    await srvRequest(srv, "provider/updateAccountConfig", {
+      revision: `bb-start-plan:${builtin.revision}`,
+      // NodeZCodeBuiltinProviderConfigSource keys its revision by the active file's absolute path.
+      basedOnZCodeBuiltinRevision: `zcode-builtin:${builtin.revision}:${crypto.createHash("sha256").update(path.resolve(env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE)).digest("hex")}`,
+      providers: { [START_PROVIDER]: { access: { type: "zhipu-account", entitled: true }, builtinModelIds: startPlan.config.builtinModelIds } },
+      states: { [START_PROVIDER]: { availability: "available", entitled: true, current: true } },
+    });
+  }
+  return srv;
+}
+// Resume the persisted ZCode session on this server or create a fresh one, then pin mode and the event subscription.
+async function ensureZSession(s, srv, target) {
+  if (s.zcodeSessionId && s.zserver === srv && s.zsubscribed) return;
+  const mode = MODE_CLI[effectiveMode()] || "yolo";
+  if (s.zcodeSessionId) {
+    try {
+      await srvRequest(srv, "session/resume", { sessionId: s.zcodeSessionId });
+    } catch (e) {
+      log("session/resume failed, starting a fresh session:", String(e?.message || e));
+      s.zcodeSessionId = null;
+    }
+  }
+  if (!s.zcodeSessionId) {
+    const cwd = s.cwd || HOME;
+    const res = await srvRequest(srv, "session/create", {
+      workspace: { workspacePath: cwd, workspaceKey: cwd },
+      model: { providerId: target.providerId, modelId: target.modelId, options: { reasoningLevel: s.effort } },
+    });
+    s.zcodeSessionId = res?.session?.sessionId;
+    if (!s.zcodeSessionId) throw new AcpError(-32603, "app-server returned no sessionId");
+    saveSession(s);
+  }
+  await srvRequest(srv, "session/setMode", { sessionId: s.zcodeSessionId, mode });
+  await srvRequest(srv, "session/subscribe", { sessionId: s.zcodeSessionId, deliveryKind: "desktop-continuous" });
+  s.zserver = srv;
+  s.zsubscribed = true;
+}
+async function runTurnServer(s, promptText) {
+  const model = MODELS.some((m) => m.value === s.model) ? s.model : DEFAULT_MODEL;
+  const target = serverTarget(model);
+  const srv = await ensureServer(target);
+  await ensureZSession(s, srv, target);
+  const turn = { seenTools: new Set() };
+  s.active = { srv, zsid: s.zcodeSessionId, turn };
+  const promise = new Promise((resolve, reject) => {
+    turn.resolve = resolve;
+    turn.reject = reject;
+  });
+  const sentAt = Date.now();
+  try {
+    await srvRequest(srv, "session/send", {
+      sessionId: s.zcodeSessionId,
+      content: promptText,
+      modelSelection: { providerId: target.providerId, modelId: target.modelId, options: { reasoningLevel: s.effort } },
+    });
+    log(`session/send accepted in ${Date.now() - sentAt}ms`);
+  } catch (e) {
+    if (s.active?.turn === turn) s.active = null;
+    throw e;
+  }
+  return promise;
+}
+function requestClient(method, params) {
+  const id = `agent-${++clientSeq}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      if (clientPending.delete(id)) reject(new AcpError(-32000, "client request timed out"));
+    }, 300000);
+    timer.unref();
+    clientPending.set(id, { resolve, reject, timer });
+    send({ id, method, params });
+  });
 }
 
 function runTurn(s, promptText) {
   const model = MODELS.some((m) => m.value === s.model) ? s.model : DEFAULT_MODEL;
-  const free = model === FREE_MODEL;
-  let dataDir = null;
-  if (free) {
-    // The Start Plan turn is authorized with the app's own zcodejwttoken (Authorization header) and signed with the Coding Plan
-    // key; both are read fresh and go into the data dir's provider_config.json (0600) right before the CLI runs.
-    const token = readAppToken();
-    const apiKey = readStoredKey(FREE_KEY_STORE);
-    if (!token) throw new AcpError(-32000, redact(`the desktop app's zcodejwttoken (${APP_CREDENTIALS}) is missing or undecryptable; sign in inside the ZCode app or run this turn through the window`));
-    if (!apiKey) throw new AcpError(-32000, redact(`the Coding Plan API key for ${FREE_KEY_STORE} is not stored; run \`zcode-cli-acp set-key\`, or run this turn through the window`));
-    SECRETS.add(token);
-    SECRETS.add(apiKey);
-    dataDir = path.join(CLI_HOME, "start-plan");
-    const v2 = path.join(dataDir, ".zcode", "v2");
-    fs.mkdirSync(v2, { recursive: true });
-    const config = path.join(v2, "provider_config.json");
-    fs.writeFileSync(config, JSON.stringify(startPlanConfig(token, apiKey)) + "\n", { mode: 0o600 });
-    fs.chmodSync(config, 0o600);
-  }
+  // The legacy -p transport has no Start Plan runtime-auth client. Free always uses app-server.
+  if (model === FREE_MODEL) return runTurnServer(s, promptText);
   const mode = MODE_CLI[effectiveMode()] || "yolo";
   const args = ["-p", promptText, "--json", "--mode", mode, "--cwd", s.cwd];
   let attachFile = null;
@@ -562,7 +877,7 @@ function runTurn(s, promptText) {
     args.push("--attach", attachFile);
   }
   if (s.zcodeSessionId) args.push("--resume", s.zcodeSessionId);
-  const child = spawn(process.execPath, [CLI_ENTRY, ...args], { env: cliEnv(model, dataDir), stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [CLI_ENTRY, ...args], { env: cliEnv(model), stdio: ["ignore", "pipe", "pipe"] });
   s.active = { child, attachFile };
   let stdout = "";
   let stderr = "";
@@ -585,9 +900,6 @@ function runTurn(s, promptText) {
       finish(() => {
         const json = parseJsonResult(stdout);
         if (s.cancelled && !json) return resolve({ cancelled: true });
-        if (free && (json?.providerCode === 1005 || /exceed quota limit/i.test(stdout))) {
-          return reject(new AcpError(-32000, redact("the Start Plan's free quota is used up or outside its hours (providerCode 1005, exceed quota limit); try again in the promo hours or run this turn through the window")));
-        }
         if (!s.cancelled && (code !== 0 || /project_token_login_failed|Select a model/.test(stderr))) {
           return reject(new AcpError(-32000, redact(`${KEY_ERROR} (${(stderr || stdout || `exit ${code}`).trim().slice(-200)})`)));
         }
@@ -608,13 +920,13 @@ async function runPrompt(s, params) {
   s.cancelled = false;
   s.emitted = false;
   try {
-    const result = await runTurn(s, text);
+    const result = TRANSPORT === "cli" ? await runTurn(s, text) : await runTurnServer(s, text);
     if (result.cancelled || s.cancelled) return { stopReason: "cancelled" };
     const json = result.json;
     if (json.sessionId) {
       s.zcodeSessionId = json.sessionId;
       saveSession(s);
-      applyParts(s, sqliteParts(s.zcodeSessionId, s.watchSince || 0), false);
+      if (TRANSPORT === "cli" && s.model !== FREE_MODEL) applyParts(s, sqliteParts(s.zcodeSessionId, s.watchSince || 0), false);
     }
     const response = typeof json.response === "string" ? json.response : "";
     if (response && !s.emitted) update(s.id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: response } });
@@ -633,6 +945,12 @@ async function runPrompt(s, params) {
 function cancelSession(s) {
   s.cancelled = true;
   if (s.active?.child) killGroup(s.active.child);
+  const act = s.active;
+  if (act?.srv && act.turn) {
+    srvRequest(act.srv, "session/stop", { sessionId: act.zsid })
+      .catch((e) => log("session/stop failed:", String(e?.message || e)))
+      .finally(() => finishTurn(s, act.turn, { cancelled: true }));
+  }
 }
 
 async function handle(method, params) {
@@ -698,7 +1016,15 @@ rl.on("line", (line) => {
   } catch {
     return;
   }
-  if (msg.method === undefined) return;
+  if (msg.method === undefined) {
+    const p = clientPending.get(msg.id);
+    if (p) {
+      clientPending.delete(msg.id);
+      clearTimeout(p.timer);
+      msg.error ? p.reject(new AcpError(msg.error.code ?? -32603, msg.error.message || "client error")) : p.resolve(msg.result);
+    }
+    return;
+  }
   if (msg.method === "session/cancel") {
     const s = sessions.get(msg.params?.sessionId);
     if (s) cancelSession(s);
@@ -720,6 +1046,7 @@ function shutdown() {
   const ends = [...sessions.values()].map((s) => endSession(s).catch((e) => log("end of session failed:", String(e?.message || e))));
   Promise.race([Promise.all(ends), new Promise((r) => setTimeout(r, 5000))]).finally(() => {
     endAllMcp();
+    for (const srv of servers.values()) killServer(srv, "agent shutdown");
     process.exit(0);
   });
   setTimeout(() => process.exit(0), 8000).unref();

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -67,7 +68,7 @@ test("first turn uses send with model and effort, second turn uses continue, onl
 });
 
 test("the Flash model is offered twice: the plain one runs on the plan, the «· Free» one only on the Start Plan", async () => {
-  for (const [value, route] of [["glm-5.3-flash", "plan"], ["glm-5.3-flash-free", "free"]]) {
+  for (const [value, route] of [["glm-5.3-flash", "plan"]]) {
     const { agent, cwd, calls } = setup();
     await agent.request("initialize", { protocolVersion: 1 });
     const s = await agent.request("session/new", { cwd, mcpServers: [] });
@@ -80,19 +81,20 @@ test("the Flash model is offered twice: the plain one runs on the plan, the «·
   }
 });
 
-test("Free keeps the same physical model: two turns and close do not reset it or replay a baseline process", async () => {
-  const { agent, cwd, calls } = setup();
+test("Free keeps one CLI conversation for two turns and never touches the window", async () => {
+  const { agent, cwd, dir, calls, cliTurns, rec } = setupCli();
+  seedFreeCliStores(dir);
   try {
     await agent.request("initialize", { protocolVersion: 1 });
     const s = await agent.request("session/new", { cwd, mcpServers: [] });
     await agent.request("session/set_config_option", { sessionId: s.sessionId, configId: "model", value: "glm-5.3-flash-free" });
     await prompt(agent, s.sessionId, "first");
-    agent.updates.length = 0;
     await prompt(agent, s.sessionId, "second");
-    assert.equal(text(agent.updates), "ANSWER:second");
     await agent.request("session/close", { sessionId: s.sessionId });
-    assert.equal(calls().filter((c) => c.startsWith("mode-reset ")).length, 0);
-    assert.equal(calls().filter((c) => c.startsWith("watch ")).length, 2);
+    assert.equal(calls().length, 0);
+    assert.equal(cliTurns().length, 2);
+    const rpc = fs.readFileSync(path.join(rec, "rpc.log"), "utf8");
+    assert.equal(rpc.split("session/create ").length - 1, 1);
   } finally { agent.close(); }
 });
 
@@ -163,16 +165,26 @@ test("a turn the plan refused for its concurrency limit is sent again after a pa
   agent.close();
 });
 
-test("a free-plan chat continues its task in the free queue", async () => {
-  const { agent, cwd, calls } = setup();
-  await agent.request("initialize", { protocolVersion: 1 });
-  const s = await agent.request("session/new", { cwd, mcpServers: [] });
-  await agent.request("session/set_config_option", { sessionId: s.sessionId, configId: "model", value: "glm-5.3-flash-free" });
-  await prompt(agent, s.sessionId, "first");
-  await prompt(agent, s.sessionId, "second");
-  assert.ok(calls().some((c) => c.startsWith("send ") && / --route free/.test(c)));
-  assert.ok(calls().some((c) => c.startsWith("continue task_") && / --pool free/.test(c)));
-  agent.close();
+test("a Free conversation is resumed after the outer ACP agent restarts", async () => {
+  const d = setupCli();
+  seedFreeCliStores(d.dir);
+  let agent = d.agent;
+  try {
+    await agent.request("initialize", { protocolVersion: 1 });
+    const s = await agent.request("session/new", { cwd: d.cwd, mcpServers: [] });
+    await agent.request("session/set_config_option", { sessionId: s.sessionId, configId: "model", value: "glm-5.3-flash-free" });
+    await prompt(agent, s.sessionId, "first");
+    await agent.request("session/close", { sessionId: s.sessionId });
+    agent.close();
+    agent = startAgent(process.execPath, [agentPath], d.env);
+    await agent.request("initialize", { protocolVersion: 1 });
+    await agent.request("session/load", { sessionId: s.sessionId, cwd: d.cwd, mcpServers: [] });
+    await prompt(agent, s.sessionId, "second");
+    const rpc = fs.readFileSync(path.join(d.rec, "rpc.log"), "utf8");
+    assert.equal(rpc.split("session/create ").length - 1, 1);
+    assert.ok(rpc.includes("session/resume "));
+    assert.equal(d.calls().length, 0);
+  } finally { agent.close(); }
 });
 
 function second(a, extraEnv = {}) {
@@ -413,22 +425,32 @@ function setupCli({ cache = true, extraEnv = {} } = {}) {
   if (cache) seedModels(dir);
   const cwd = fs.mkdtempSync(path.join("/tmp", "zcode-acp-cli-cwd-"));
   const cliHome = path.join(dir, "cli-home");
-  // A stored Coding Plan key as `zcode-cli-acp set-key` leaves it: <cli-home>/<model>/.zcode/v2/credentials.json. The agent only
-  // checks that the file exists; the real set-key command runs end to end in the task check.
+  // A stored Coding Plan key as `zcode-cli-acp set-key` leaves it: <cli-home>/<model>/.zcode/v2/credentials.json with a real
+  // decryptable api-key entry — the app-server transport reads it to sign the bb-coding-plan provider config.
   for (const model of ["GLM-5.3-Flash", "GLM-5.3"]) {
     fs.mkdirSync(path.join(cliHome, model, ".zcode", "v2"), { recursive: true });
-    fs.writeFileSync(path.join(cliHome, model, ".zcode", "v2", "credentials.json"), "{}\n", { mode: 0o600 });
+    fs.writeFileSync(path.join(cliHome, model, ".zcode", "v2", "credentials.json"), JSON.stringify({ "account-provider:coding-plan:account:acc:api-key": encValue("dummyid.dummysecret", credentialKeyOf(dir)) }), { mode: 0o600 });
   }
   const rec = path.join(dir, "record");
+  const fixtureBin = path.join(dir, "bin");
+  fs.mkdirSync(fixtureBin);
+  fs.writeFileSync(path.join(fixtureBin, "bb"), "#!/bin/sh\nexit 0\n", { mode: 0o755 }); // tests never send a real push
+  const builtin = path.join(dir, "builtin.json");
+  fs.writeFileSync(builtin, JSON.stringify({ revision: 43, config: { providerConfigRules: { providerRules: [{ providerId: "account:zai-start-plan", config: { builtinModelIds: ["GLM-5.3-Flash"] } }] } } }));
+  const appInfo = path.join(dir, "Info.plist");
+  fs.writeFileSync(appInfo, '<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>3.17.2</string></dict></plist>');
   fs.mkdirSync(rec);
   const env = {
     HOME: dir,
+    PATH: fixtureBin + path.delimiter + process.env.PATH,
     ZCODE_ACP_BRIDGE: fakePath,
     FAKE_ZC_DIR: dir,
     FAKE_ZC_ROOT: fs.realpathSync(cwd),
     ZCODE_ACP_SESSIONS: path.join(dir, "sessions.json"),
     ZCODE_CLI_ENTRY: path.join(here, "support", "fake-zcode-cli.mjs"),
     ZCODE_CLI_HOME: cliHome,
+    ZCODE_APP_INFO_PLIST: appInfo,
+    ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: builtin,
     ZCODE_CLI_ACP_SESSIONS: path.join(dir, "cli-sessions.json"),
     FAKE_ZCODE_RECORD: rec,
     FAKE_ZCODE_RESPONSE: "cli-answer",
@@ -440,6 +462,7 @@ function setupCli({ cache = true, extraEnv = {} } = {}) {
     cwd,
     agent,
     rec,
+    env,
     calls: () => (fs.existsSync(path.join(dir, "calls.log")) ? fs.readFileSync(path.join(dir, "calls.log"), "utf8").split("\n").filter((l) => l.startsWith("send ")) : []),
     cliTurns: () => fs.readdirSync(rec).filter((f) => /^turn-\d+\.json$/.test(f)),
   };
@@ -455,6 +478,36 @@ test("with a stored Coding Plan key the model list shows the · Paid tariffs, al
   agent.close();
 });
 
+test("Free verification waits without window fallback, can be cancelled, and a resumed probe clears the shared pause", async () => {
+  const d = setupCli({ extraEnv: { FAKE_ZCODE_RESPONSE: "request has been blocked due to unusual activity", FAKE_ZCODE_RESULT_TYPE: "error_during_execution", FAKE_ZCODE_AUTH: "1" } });
+  seedFreeCliStores(d.dir);
+  let agent = d.agent;
+  try {
+    await agent.request("initialize", { protocolVersion: 1 });
+    const s = await agent.request("session/new", { cwd: d.cwd, mcpServers: [] });
+    await agent.request("session/set_config_option", { sessionId: s.sessionId, configId: "model", value: "glm-5.3-flash-free" });
+    const pending = prompt(agent, s.sessionId, "check");
+    await agent.waitFor((u) => u.sessionUpdate === "agent_thought_chunk" && /30-minute pause/.test(u.content.text));
+    const file = path.join(d.dir, ".zcode-bridge", "free-traffic.json");
+    const paused = JSON.parse(fs.readFileSync(file));
+    assert.ok(paused.blockedUntil > Date.now() + 29 * 60000);
+    assert.equal(paused.needsProbe, true);
+    assert.equal(d.cliTurns().length, 1, "no immediate retry");
+    agent.notify("session/cancel", { sessionId: s.sessionId });
+    assert.equal((await pending).stopReason, "cancelled");
+    agent.close();
+    // Advance only the persisted test fixture's cooldown; production has no short-pause environment switch.
+    fs.writeFileSync(file, JSON.stringify({ ...paused, active: [], blockedUntil: Date.now() - 1 }));
+    agent = startAgent(process.execPath, [agentPath], { ...d.env, FAKE_ZCODE_RESPONSE: "probe-ok", FAKE_ZCODE_RESULT_TYPE: "success" });
+    await agent.request("initialize", { protocolVersion: 1 });
+    await agent.request("session/load", { sessionId: s.sessionId, cwd: d.cwd, mcpServers: [] });
+    assert.equal((await prompt(agent, s.sessionId, "check")).stopReason, "end_turn");
+    assert.equal(JSON.parse(fs.readFileSync(file)).needsProbe, false);
+    assert.equal(d.cliTurns().length, 2);
+    assert.equal(d.calls().length, 0);
+  } finally { agent.close(); }
+});
+
 test("with a stored key a turn on glm-5.3-flash runs through the ZCode CLI, the window gets no send, and the client sees the CLI's answer", async () => {
   const { agent, cwd, dir, rec, calls, cliTurns } = setupCli();
   try {
@@ -467,23 +520,22 @@ test("with a stored key a turn on glm-5.3-flash runs through the ZCode CLI, the 
     assert.equal(calls().length, 0, "the window bridge was not used");
     assert.ok(text(agent.updates).includes("cli-answer"));
     const turn = JSON.parse(fs.readFileSync(path.join(rec, "turn-1.json"), "utf8"));
-    assert.ok(turn.argv.includes(cwd), "the CLI runs in the chat folder");
+    assert.equal(turn.workspace?.workspacePath, cwd, "the CLI runs in the chat folder");
     assert.equal(turn.env.ZCODE_DATA_BASE_DIR, path.join(dir, "cli-home", "GLM-5.3-Flash"));
   } finally {
     agent.close();
   }
 });
 
-test("with a stored key a turn on glm-5.3-flash-free still runs through the window with --route free and does not start the CLI", async () => {
+test("with no app token Free fails without falling back to the window", async () => {
   const { agent, cwd, calls, cliTurns } = setupCli();
   try {
     await agent.request("initialize", { protocolVersion: 1 });
     const s = await agent.request("session/new", { cwd, mcpServers: [] });
     await agent.request("session/set_config_option", { sessionId: s.sessionId, configId: "model", value: "glm-5.3-flash-free" });
-    const r = await prompt(agent, s.sessionId, "free hello");
-    assert.equal(r.stopReason, "end_turn");
-    assert.match(calls()[0], / --route free/);
-    assert.equal(cliTurns().length, 0, "the CLI was not started");
+    await assert.rejects(prompt(agent, s.sessionId, "free hello"), /zcodejwttoken/);
+    assert.equal(calls().length, 0, "Free never sends to the window");
+    assert.equal(cliTurns().length, 0);
   } finally {
     agent.close();
   }
@@ -545,30 +597,29 @@ test("with the app token readable and the key stored, a turn on glm-5.3-flash-fr
     assert.equal(turn.env.ZCODE_DATA_BASE_DIR, path.join(dir, "cli-home", "start-plan"));
     const configFile = path.join(dir, "cli-home", "start-plan", ".zcode", "v2", "provider_config.json");
     const blob = fs.readFileSync(configFile, "utf8");
-    assert.ok(blob.includes("https://zcode.z.ai/api/v1/zcode-plan/anthropic"), "the Start Plan endpoint");
-    assert.ok(blob.includes("Bearer dummy-app-jwt-not-real"), "the app token as the Authorization header");
+    assert.equal(JSON.parse(blob).config.defaultModelSelection.providerId, "account:zai-start-plan");
+    assert.equal(blob.includes("dummy-app-jwt-not-real"), false);
     assert.equal(fs.statSync(configFile).mode & 0o077, 0, "provider_config.json is private (0600)");
   } finally {
     agent.close();
   }
 });
 
-test("without a readable app token a turn on glm-5.3-flash-free falls back to the window with --route free", async () => {
+test("without a readable app token Free reports the missing token headless", async () => {
   const { agent, cwd, calls, cliTurns } = setupCli();
   try {
     await agent.request("initialize", { protocolVersion: 1 });
     const s = await agent.request("session/new", { cwd, mcpServers: [] });
     await agent.request("session/set_config_option", { sessionId: s.sessionId, configId: "model", value: "glm-5.3-flash-free" });
-    const r = await prompt(agent, s.sessionId, "free hello");
-    assert.equal(r.stopReason, "end_turn");
-    assert.match(calls()[0], / --route free/);
-    assert.equal(cliTurns().length, 0, "the CLI was not started");
+    await assert.rejects(prompt(agent, s.sessionId, "free hello"), /zcodejwttoken/);
+    assert.equal(calls().length, 0, "Free never sends to the window");
+    assert.equal(cliTurns().length, 0);
   } finally {
     agent.close();
   }
 });
 
-test("with an undecryptable app credentials.json a turn on glm-5.3-flash-free falls back to the window with --route free", async () => {
+test("with undecryptable app credentials Free reports the missing token headless", async () => {
   const { agent, cwd, dir, calls, cliTurns } = setupCli();
   seedFreeCliStores(dir);
   fs.writeFileSync(path.join(dir, ".zcode", "v2", "credentials.json"), JSON.stringify({ zcodejwttoken: "enc:v1:AAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAA" }));
@@ -576,10 +627,9 @@ test("with an undecryptable app credentials.json a turn on glm-5.3-flash-free fa
     await agent.request("initialize", { protocolVersion: 1 });
     const s = await agent.request("session/new", { cwd, mcpServers: [] });
     await agent.request("session/set_config_option", { sessionId: s.sessionId, configId: "model", value: "glm-5.3-flash-free" });
-    const r = await prompt(agent, s.sessionId, "free hello");
-    assert.equal(r.stopReason, "end_turn");
-    assert.match(calls()[0], / --route free/);
-    assert.equal(cliTurns().length, 0, "the CLI was not started");
+    await assert.rejects(prompt(agent, s.sessionId, "free hello"), /zcodejwttoken/);
+    assert.equal(calls().length, 0, "Free never sends to the window");
+    assert.equal(cliTurns().length, 0);
   } finally {
     agent.close();
   }
@@ -600,7 +650,7 @@ test("a Start Plan quota result (providerCode 1005, exceed quota limit) reaches 
 
 test("a CLI failure echoing the app token yields an error, session updates and agent stderr without the token", async () => {
   const token = "dummy-app-jwt-not-real";
-  const { agent, cwd, dir } = setupCli({ extraEnv: { FAKE_ZCODE_LEAK: `provider_config: Authorization Bearer ${token} end` } });
+  const { agent, cwd, dir } = setupCli({ extraEnv: { FAKE_ZCODE_RESPONSE: `provider_config: Authorization Bearer ${token} end`, FAKE_ZCODE_RESULT_TYPE: "error_during_execution" } });
   seedFreeCliStores(dir);
   try {
     await agent.request("initialize", { protocolVersion: 1 });
@@ -608,7 +658,7 @@ test("a CLI failure echoing the app token yields an error, session updates and a
     await agent.request("session/set_config_option", { sessionId: s.sessionId, configId: "model", value: "glm-5.3-flash-free" });
     await assert.rejects(prompt(agent, s.sessionId, "free hello"), (e) => {
       assert.equal(String(e.message).includes(token), false, "the error message carries the token");
-      return /set-key/.test(String(e.message));
+      return /redacted/.test(String(e.message));
     });
     assert.equal(JSON.stringify(agent.updates).includes(token), false, "session updates carry the token");
     assert.equal(fs.readFileSync(path.join(dir, ".zcode-bridge", "acp.log"), "utf8").includes(token), false, "the agent's stderr carries the token");
@@ -620,7 +670,6 @@ test("a CLI failure echoing the app token yields an error, session updates and a
 });
 
 // Credential helpers for the headless free-turn tests, loaded here so the diff to this file stays one append at the end.
-const { createCipheriv, createHash, randomBytes } = await import("node:crypto");
 
 // A value encrypted the way ZCode and set-key encrypt credentials (AES-256-GCM, fallback key of platform + HOME + user).
 function encValue(plain, key) {
@@ -642,6 +691,7 @@ function writeAppCredentials(dir, token = "dummy-app-jwt-not-real") {
 // GLM-5.3-Flash key store (the layout `zcode-cli-acp set-key` leaves).
 function seedFreeCliStores(dir) {
   writeAppCredentials(dir);
+  fs.writeFileSync(path.join(dir, ".zcode", "v2", "telemetry-state.json"), JSON.stringify({ deviceMid: "00000000-0000-4000-8000-000000000001" }));
   const v2 = path.join(dir, "cli-home", "GLM-5.3-Flash", ".zcode", "v2");
   fs.mkdirSync(v2, { recursive: true });
   fs.writeFileSync(path.join(v2, "credentials.json"), JSON.stringify({ "account-provider:coding-plan:account:acc:api-key": encValue("dummyid.dummysecret", credentialKeyOf(dir)) }), { mode: 0o600 });

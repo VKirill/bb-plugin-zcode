@@ -71,7 +71,7 @@ run swiftc -O -o "$BUILD/zcax" "$SRC/native/zcax.swift"
 # 3. install
 say "Installing to $SHARE and linking into $BIN_DIR"
 run mkdir -p "$SHARE" "$BIN_DIR"
-for f in zcbridge zcode-acp zcode-acp.mjs zcode-cli-acp zcode-cli-acp.mjs; do run install -m 0755 "$SRC/bin/$f" "$SHARE/$f"; done
+for f in zcbridge zcode-acp zcode-acp.mjs zcode-cli-acp zcode-cli-acp.mjs zcode-free-pool.mjs; do run install -m 0755 "$SRC/bin/$f" "$SHARE/$f"; done
 run install -m 0755 "$BUILD/zcax" "$SHARE/zcax"
 for c in zcbridge zcode-acp zcode-cli-acp zcax; do
   if [ -e "$BIN_DIR/$c" ] && [ ! -L "$BIN_DIR/$c" ]; then

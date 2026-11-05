@@ -5,7 +5,10 @@
 //   session/prompt    first turn `zcbridge send`, later turns `zcbridge continue`; then `zcbridge watch` is turned into
 //                     session/update events; permission cards become session/request_permission (allow once / deny)
 //   paid models       a «· Paid» model (its Coding Plan key is stored and the ZCode CLI supports it) runs in a `zcode-cli-acp.mjs`
-//                     child ACP agent instead of the window; free models, and paid models without a stored key, use the window
+//                     child ACP agent instead of the window; Free always uses builtin Start Plan in that headless child.
+//   free admission    machine-wide max_parallel_free, 30 s between new conversations, persistent conversations per BB chat;
+//                     busy backoff 30/60/120 s with jitter; verification pauses Free for 30 min, then allows one probe.
+//                     Captchas are never solved automatically and Free never switches to the window.
 //   session/cancel    `zcbridge cancel` (Stop through accessibility, a pending permission card denied first; a few seconds)
 //   mcpServers        the servers BB passes in session/new / session/load are merged into <cwd>/.zcode/config.json (`mcp.servers`,
 //                     names prefixed `bb-`) and taken out again when the session or the process ends; the project's own entries stay
@@ -38,10 +41,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { FreePool, freeFailure, freeRetryDelay } from "./zcode-free-pool.mjs";
 
-const VERSION = "0.5.1";
+const VERSION = "0.5.6";
 const HOME = os.homedir();
 const STATE_DIR = path.join(HOME, ".zcode-bridge");
+const freePool = new FreePool(STATE_DIR);
 const BRIDGE = process.env.ZCODE_ACP_BRIDGE || [path.join(path.dirname(fs.realpathSync(process.argv[1] || ".")), "zcbridge"), path.join(HOME, ".local", "bin", "zcbridge"), path.join(HOME, ".agents", "bin", "zcbridge")].find((f) => fs.existsSync(f)) || "zcbridge";
 const SESSIONS_FILE = process.env.ZCODE_ACP_SESSIONS || path.join(STATE_DIR, "acp-sessions.json");
 const PROMPT_DIR = path.join(STATE_DIR, "acp-prompts");
@@ -180,11 +185,11 @@ function loadStore() {
   }
 }
 function saveSession(s) {
-  if (!s.taskId) return;
+  if (!s.taskId && !s.cliSessionId) return;
   try {
     fs.mkdirSync(STATE_DIR, { recursive: true });
     const store = loadStore();
-    store[s.id] = { taskId: s.taskId, cwd: s.cwd, model: s.model, effort: s.effort, at: Date.now() };
+    store[s.id] = { taskId: s.taskId, cliSessionId: s.cliSessionId, backend: s.backend, cwd: s.cwd, model: s.model, effort: s.effort, at: Date.now() };
     const keep = Object.entries(store).sort((a, b) => b[1].at - a[1].at).slice(0, 200);
     fs.writeFileSync(SESSIONS_FILE, JSON.stringify(Object.fromEntries(keep)));
   } catch (e) {
@@ -893,12 +898,10 @@ let resetChain = Promise.resolve();
 
 // A chat's folder works in the ZCode project of that folder (or of the git repository it lies in); an unknown folder is registered by the
 // bridge through ZCode's own open-folder link, unless ZCODE_ACP_AUTOADD=0.
-// The backend a model's turns run on: a free model runs on the Start Plan through the window; a model whose Coding Plan key is
-// stored and whose bridge name the ZCode CLI supports (a «· Paid» model) runs through the CLI; a «· Free» model runs through the
-// CLI too (as the backend "cli-free", on the Start Plan) when the app's zcodejwttoken is readable and the Coding Plan key is
-// stored; everything else runs through the window on the plan (Flash with `--route plan`, free with `--route free`).
+// Free is headless only. Missing app credentials fail clearly in the child; they never select a window or a paid route.
+// Paid uses its stored Coding Plan key, or the window on the paid plan when that key is absent.
 function modelBackend(model) {
-  if (model.route === "free") return CLI_MODELS.has(model.bridge) && appTokenReadable() && cliKeyStored(model.bridge) ? "cli-free" : "window";
+  if (model.route === "free") return "cli-free";
   return CLI_MODELS.has(model.bridge) && cliKeyStored(model.bridge) ? "cli" : "window";
 }
 
@@ -907,18 +910,66 @@ function modelBackend(model) {
 // are relayed as they come). The free tariff selects the child's Start Plan model.
 async function runCliTurn(s, model, text) {
   const child = await ensureCliChild();
+  if (s.cancelled) return { stopReason: "cancelled" };
   const cliModel = model.route === "free" ? CLI_FREE_MODEL : model.bridge;
   if (!s.cliSessionId || s.cliChildEpoch !== child.epoch) {
     // BB's MCP servers are already merged into <cwd>/.zcode/config.json for this session; the CLI reads them from there.
-    const r = await cliRequest(child, "session/new", { cwd: s.cwd, mcpServers: [] });
-    s.cliSessionId = r.sessionId;
+    if (s.cliSessionId) await cliRequest(child, "session/load", { sessionId: s.cliSessionId, cwd: s.cwd, mcpServers: [] });
+    else {
+      const r = await cliRequest(child, "session/new", { cwd: s.cwd, mcpServers: [] });
+      s.cliSessionId = r.sessionId;
+    }
     s.cliChildEpoch = child.epoch;
     s.backend = model.route === "free" ? "cli-free" : "cli";
+    saveSession(s);
   }
   await cliRequest(child, "session/set_config_option", { sessionId: s.cliSessionId, configId: "model", value: cliModel });
   await cliRequest(child, "session/set_config_option", { sessionId: s.cliSessionId, configId: "effort", value: s.effort });
+  if (s.cancelled) return { stopReason: "cancelled" };
   const result = await cliRequest(child, "session/prompt", { sessionId: s.cliSessionId, prompt: [{ type: "text", text }] });
   return result || { stopReason: "end_turn" };
+}
+
+function notifyVerification() {
+  const args = ["push-notifications", "send", "--title", "ZCode просит проверку: откройте ZCode и пройдите её"];
+  if (process.env.BB_THREAD_ID) args.push("--thread", process.env.BB_THREAD_ID);
+  const proc = spawn("bb", args, { stdio: "ignore", timeout: 30000 });
+  proc.on("error", () => log("Free verification notification: push CLI unavailable"));
+  proc.on("exit", (code) => log("Free verification notification:", code === 0 ? "sent" : "not delivered"));
+}
+async function runFreeCliTurn(s, model, text) {
+  let busyRetries = 0, verificationProbe = false;
+  for (;;) {
+    const lease = await freePool.acquire({ cold: !s.cliSessionId, cancelled: () => s.cancelled, waiting: (reason, ms) => {
+      update(s.id, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: `ZCode Free: waiting (${reason}, up to ${Math.ceil(ms / 1000)} s). Verification requires opening ZCode manually; Free stays headless.\n` } });
+    } });
+    if (!lease) return { stopReason: "cancelled" };
+    log("Free request start", JSON.stringify({ sessionId: s.id, backend: "cli-free", at: new Date(lease.startedAt).toISOString(), concurrency: lease.concurrency, probe: lease.probe }));
+    try {
+      appTokenReadable(); // redact any child log that echoes the current app token
+      const result = await runCliTurn(s, model, text);
+      await freePool.finish(lease, result.stopReason === "cancelled" ? "cancelled" : "ok");
+      log("Free request outcome", s.id, result.stopReason === "cancelled" ? "cancelled" : "ok");
+      return result;
+    } catch (e) {
+      const outcome = freeFailure(String(e.message));
+      const state = await freePool.finish(lease, outcome);
+      log("Free request outcome", s.id, outcome);
+      if (s.cancelled) return { stopReason: "cancelled" };
+      if (outcome === "verification") {
+        if (state.notify) notifyVerification();
+        update(s.id, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: `ZCode просит проверку: откройте ZCode и пройдите её. Free is waiting for the 30-minute pause; one pending turn will probe afterwards.\n` } });
+        if (verificationProbe || lease.probe) throw e;
+        verificationProbe = true;
+        continue;
+      }
+      if (outcome !== "busy" || busyRetries === 3) throw e;
+      const delay = freeRetryDelay(busyRetries++);
+      update(s.id, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: `ZCode Free is busy; retry ${busyRetries}/3 in ${Math.ceil(delay / 1000)} s.\n` } });
+      await pause(s, delay);
+      if (s.cancelled) return { stopReason: "cancelled" };
+    }
+  }
 }
 
 async function runWindowTurn(s, turn, model, eff, text) {
@@ -1005,7 +1056,7 @@ async function runPrompt(s, params) {
       s.backend = null;
     }
     if (backend !== "window") {
-      const r = await runCliTurn(s, model, text);
+      const r = backend === "cli-free" ? await runFreeCliTurn(s, model, text) : await runCliTurn(s, model, text);
       if (s.cancelled && (!r || r.stopReason !== "cancelled")) return { stopReason: "cancelled" };
       return r;
     }
@@ -1029,7 +1080,7 @@ function ensureCancel(s) {
   if (s.cancelDone) return Promise.resolve();
   if (s.active?.child) s.active.child.kill("SIGTERM");
   s.cancelling = (async () => {
-    if (s.backend === "cli") {
+    if (s.backend === "cli" || s.backend === "cli-free") {
       const child = cli;
       if (child && s.cliSessionId) cliSend(child, { method: "session/cancel", params: { sessionId: s.cliSessionId } });
     } else if (s.taskId) {
@@ -1068,6 +1119,8 @@ async function handle(method, params) {
       const s = newSession(params.sessionId, params.cwd || saved?.cwd || HOME);
       if (saved) {
         s.taskId = saved.taskId;
+        s.cliSessionId = saved.cliSessionId || null;
+        s.backend = saved.backend || null;
         s.model = saved.model || s.model;
         s.effort = saved.effort || s.effort;
         s.firstModel = s.model;
