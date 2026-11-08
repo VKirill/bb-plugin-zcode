@@ -95,7 +95,9 @@ function loadModels() {
     cache = JSON.parse(fs.readFileSync(MODELS_FILE, "utf8"));
   } catch {}
   const list = (cache?.models || []).filter((m) => m.enabled).map((m) => ({ value: slug(m.name), name: m.name, bridge: m.name }));
-  const models = withTariffs(list.length ? list : FALLBACK_MODELS);
+  // Only the Start Plan model is offered: every entry but the "· Free" twin (route free) is dropped.
+  const models = withTariffs(list.length ? list : FALLBACK_MODELS).filter((m) => m.route === "free" && m.bridge === "GLM-5.3-Flash");
+  if (!models.length) models.push({ value: "glm-5.3-flash-free", name: "GLM-5.3-Flash · Free", bridge: "GLM-5.3-Flash", route: "free" });
   const wanted = MODEL_OVERRIDE && models.find((m) => m.name.toLowerCase() === MODEL_OVERRIDE.toLowerCase() || m.value === slug(MODEL_OVERRIDE));
   const own = cache?.default && models.find((m) => m.bridge === cache.default);
   return { models, defaultModel: (wanted || own || models[0]).value, stale: !cache || Date.now() - (cache.at || 0) * 1000 > MODELS_MAX_AGE_MS };
@@ -117,7 +119,9 @@ function refreshModelList() {
   const m = loadModels();
   MODELS = m.models;
   DEFAULT_MODEL = m.defaultModel;
-  if (m.stale && !refreshModelList.running) {
+  // Start Plan only: the model list is pinned to the free route, so the composer read
+  // (`zcbridge models`, a window op) is skipped entirely - the app may stay minimized.
+  if (false && m.stale && !refreshModelList.running) {
     refreshModelList.running = true;
     runBridge(["models", "--if-stale"], { timeoutMs: 120000 })
       .then((r) => {
